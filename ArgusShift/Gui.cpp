@@ -10,6 +10,7 @@
 
 #include <windows.h>
 #include <commctrl.h>
+#include <dwmapi.h>
 #include <commdlg.h>
 #include <ctime>
 #include <string>
@@ -20,6 +21,7 @@
 #pragma comment(lib, "comdlg32.lib")
 #pragma comment(lib, "user32.lib")
 #pragma comment(lib, "gdi32.lib")
+#pragma comment(lib, "dwmapi.lib")
 #pragma comment(linker, "\"/manifestdependency:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
 
 using namespace Automation;
@@ -28,6 +30,7 @@ namespace {
 
     constexpr UINT WM_APP_LOG = WM_APP + 1;
     constexpr UINT_PTR TIMER_STATUS = 1;
+    constexpr UINT_PTR TIMER_BANNER = 1;    // on the pick banner window
     constexpr int HOTKEY_CAPTURE = 1;      // F1: freeze the screen and pick on the capture
     constexpr int HOTKEY_CANCEL = 3;       // Esc: cancel the pick
 
@@ -73,8 +76,8 @@ namespace {
     };
 
     const wchar_t* projectFilter() {
-        return Lang::tr(L"ArgusShift project (*.argus;*.cppauto)\0*.argus;*.cppauto\0All files\0*.*\0",
-            L"ArgusShift プロジェクト (*.argus;*.cppauto)\0*.argus;*.cppauto\0すべてのファイル\0*.*\0");
+        return Lang::tr(L"ArgusShift project (*.argus)\0*.argus\0All files\0*.*\0",
+            L"ArgusShift プロジェクト (*.argus)\0*.argus\0すべてのファイル\0*.*\0");
     }
 
     // ------------------------------------------------------------ small helpers
@@ -167,6 +170,149 @@ namespace {
         return pos == std::wstring::npos ? L"" : p.substr(0, pos);
     }
 
+    // ------------------------------------------------------------ pick waiting banner
+
+    // A topmost, click-through, non-activating banner shown at the top of the screen while a pick
+    // waits for F1, so the waiting state is obvious even while the target (game) window is in front.
+    // It is excluded from screen capture and hidden before F1 freezes the screen.
+    class PickBanner {
+    public:
+        void show(const std::wstring& title, const std::wstring& detail, int dpi) {
+            title_ = title;
+            detail_ = detail;
+            blink_ = false;
+            if (!wnd_) create(dpi);
+            if (!wnd_) return;
+
+            // Top center of the monitor under the mouse cursor
+            POINT cur{};
+            GetCursorPos(&cur);
+            MONITORINFO mi{ sizeof(mi) };
+            GetMonitorInfoW(MonitorFromPoint(cur, MONITOR_DEFAULTTOPRIMARY), &mi);
+            int w = MulDiv(720, dpi, 96), h = MulDiv(64, dpi, 96);
+            const RECT& wa = mi.rcWork;
+            int x = wa.left + ((wa.right - wa.left) - w) / 2;
+            int y = wa.top + MulDiv(12, dpi, 96);
+            SetWindowPos(wnd_, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            InvalidateRect(wnd_, nullptr, TRUE);
+            SetTimer(wnd_, TIMER_BANNER, 500, nullptr);
+        }
+
+        void hide() {
+            if (!wnd_ || !IsWindowVisible(wnd_)) return;
+            KillTimer(wnd_, TIMER_BANNER);
+            ShowWindow(wnd_, SW_HIDE);
+            // Let DWM present a frame without the banner before the screen is captured
+            // (only matters where WDA_EXCLUDEFROMCAPTURE is unavailable).
+            DwmFlush();
+        }
+
+        void destroy() {
+            if (wnd_) DestroyWindow(wnd_);
+            wnd_ = nullptr;
+            if (titleFont_) DeleteObject(titleFont_);
+            if (bodyFont_) DeleteObject(bodyFont_);
+            titleFont_ = bodyFont_ = nullptr;
+        }
+
+    private:
+        static constexpr const wchar_t* CLASS_NAME = L"ArgusShiftPickBanner";
+
+        void create(int dpi) {
+            HINSTANCE inst = GetModuleHandleW(nullptr);
+            WNDCLASSEXW wc{ sizeof(wc) };
+            if (!GetClassInfoExW(inst, CLASS_NAME, &wc)) {
+                wc = WNDCLASSEXW{ sizeof(wc) };
+                wc.lpfnWndProc = Proc;
+                wc.hInstance = inst;
+                wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+                wc.lpszClassName = CLASS_NAME;
+                RegisterClassExW(&wc);
+            }
+            wnd_ = CreateWindowExW(
+                WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT,
+                CLASS_NAME, L"ArgusShift F1", WS_POPUP, 0, 0, 1, 1, nullptr, nullptr, inst, this);
+            if (!wnd_) return;
+            SetLayeredWindowAttributes(wnd_, 0, 235, LWA_ALPHA);
+#ifndef WDA_EXCLUDEFROMCAPTURE
+#define WDA_EXCLUDEFROMCAPTURE 0x00000011
+#endif
+            // Windows 10 2004+: never appears in BitBlt / screen captures
+            SetWindowDisplayAffinity(wnd_, WDA_EXCLUDEFROMCAPTURE);
+
+            NONCLIENTMETRICSW ncm{ sizeof(ncm) };
+            SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof(ncm), &ncm, 0);
+            LOGFONTW lf = ncm.lfMessageFont;
+            lf.lfHeight = -MulDiv(17, dpi, 96);
+            lf.lfWeight = FW_BOLD;
+            titleFont_ = CreateFontIndirectW(&lf);
+            lf.lfHeight = -MulDiv(12, dpi, 96);
+            lf.lfWeight = FW_NORMAL;
+            bodyFont_ = CreateFontIndirectW(&lf);
+        }
+
+        void paint(HDC dc) {
+            RECT rc;
+            GetClientRect(wnd_, &rc);
+            COLORREF bg = blink_ ? RGB(200, 40, 40) : RGB(230, 110, 0);
+            HBRUSH b = CreateSolidBrush(bg);
+            FillRect(dc, &rc, b);
+            DeleteObject(b);
+
+            // White frame
+            int t = MulDiv(3, GetDeviceCaps(dc, LOGPIXELSY), 96);
+            HBRUSH w = CreateSolidBrush(RGB(255, 255, 255));
+            RECT e[4] = { { rc.left, rc.top, rc.right, rc.top + t }, { rc.left, rc.bottom - t, rc.right, rc.bottom },
+                          { rc.left, rc.top, rc.left + t, rc.bottom }, { rc.right - t, rc.top, rc.right, rc.bottom } };
+            for (auto& r : e) FillRect(dc, &r, w);
+            DeleteObject(w);
+
+            SetBkMode(dc, TRANSPARENT);
+            SetTextColor(dc, RGB(255, 255, 255));
+            RECT top = rc, bottom = rc;
+            top.bottom = rc.top + (rc.bottom - rc.top) * 55 / 100;
+            bottom.top = top.bottom;
+            HGDIOBJ old = SelectObject(dc, titleFont_);
+            DrawTextW(dc, title_.c_str(), -1, &top, DT_CENTER | DT_BOTTOM | DT_SINGLELINE | DT_NOPREFIX);
+            SelectObject(dc, bodyFont_);
+            DrawTextW(dc, detail_.c_str(), -1, &bottom, DT_CENTER | DT_TOP | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+            SelectObject(dc, old);
+        }
+
+        static LRESULT CALLBACK Proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+            if (msg == WM_NCCREATE) {
+                SetWindowLongPtrW(h, GWLP_USERDATA, (LONG_PTR)reinterpret_cast<CREATESTRUCTW*>(lp)->lpCreateParams);
+            }
+            auto* self = reinterpret_cast<PickBanner*>(GetWindowLongPtrW(h, GWLP_USERDATA));
+            switch (msg) {
+            case WM_MOUSEACTIVATE: return MA_NOACTIVATE;
+            case WM_NCHITTEST:     return HTTRANSPARENT;
+            case WM_ERASEBKGND:    return 1;
+            case WM_TIMER:
+                if (self && wp == TIMER_BANNER) {
+                    self->blink_ = !self->blink_;
+                    // Stay above windows that became topmost after the banner was shown
+                    SetWindowPos(h, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                    InvalidateRect(h, nullptr, FALSE);
+                }
+                return 0;
+            case WM_PAINT: {
+                PAINTSTRUCT ps;
+                HDC dc = BeginPaint(h, &ps);
+                if (self) self->paint(dc);
+                EndPaint(h, &ps);
+                return 0;
+            }
+            }
+            return DefWindowProcW(h, msg, wp, lp);
+        }
+
+        HWND wnd_ = nullptr;
+        HFONT titleFont_ = nullptr, bodyFont_ = nullptr;
+        std::wstring title_, detail_;
+        bool blink_ = false;
+    };
+
     // ------------------------------------------------------------ main window
 
     class App {
@@ -220,6 +366,8 @@ namespace {
         void onPickStart(PickTarget target);
         void endPick();
         void onPickHotkey(int id);
+        HWND pickButton(PickTarget t) const;
+        void setPickButtonCaption(PickTarget t, bool waiting);
         void applyPickedPoint(PickTarget t, POINT pt, COLORREF c);
         void applyPickedRect(const RECT& rc);
         void applyPickedImage(const RECT& rc, const std::vector<uint32_t>& pixels);
@@ -293,6 +441,9 @@ namespace {
         bool wasRunning = false;
 
         PickTarget pickTarget = PickTarget::None;
+        HWND evPick{};
+        PickBanner pickBanner;
+        HBRUSH pickStatusBrush = nullptr;
     };
 
     // ------------------------------------------------------------ control creation
@@ -364,6 +515,7 @@ namespace {
 
     void App::applyLanguage() {
         for (const auto& t : texts) SetWindowTextW(t.first, t.second.get());
+        if (pickTarget != PickTarget::None) setPickButtonCaption(pickTarget, true);
         for (int i = 0; i < PAGE_COUNT; ++i) {
             TCITEMW item{};
             item.mask = TCIF_TEXT;
@@ -544,7 +696,8 @@ namespace {
         for (int i = 0; i < COLOR_TYPE_COUNT; ++i) SendMessageW(evType, CB_ADDSTRING, 0, (LPARAM)COLOR_TYPES[i]);
         label({ L"Color", L"色" }, LX, 244, LW, P);
         evPreview = add(L"STATIC", L"", WS_BORDER, X, 244, 80, 36, EV_PREVIEW, P);
-        formCtrls[P].push_back(button({ L"Pick from screen (F1: capture)", L"画面から取得 (F1: キャプチャ)" }, EV_PICK, X, 296, 200, 28, P));
+        evPick = button({ L"Pick from screen (F1: capture)", L"画面から取得 (F1: キャプチャ)" }, EV_PICK, X, 296, 200, 28, P);
+        formCtrls[P].push_back(evPick);
         formCtrls[P].push_back(button({ L"Test now (writes to log)", L"今すぐテスト (ログに出力)" }, EV_TEST, X, 330, 200, 28, P));
         const Text help{
             L"A detection point checks the pixel at (X, Y). Coordinates follow the 'Coords' setting: "
@@ -1029,24 +1182,64 @@ namespace {
         RegisterHotKey(hwnd, HOTKEY_CANCEL, MOD_NOREPEAT, VK_ESCAPE);
         pickTarget = t;
 
+        Text what = t == PickTarget::TemplateRegion ? Text{ L"freeze the screen and drag a region", L"静止キャプチャしてドラッグで領域指定" }
+            : t == PickTarget::TemplateImage ? Text{ L"freeze the screen and drag the template image", L"静止キャプチャしてテンプレート画像を切り出し" }
+            : t == PickTarget::StepAction ? Text{ L"freeze the screen and pick the click position", L"静止キャプチャしてクリック位置を取得" }
+            : Text{ L"freeze the screen and pick the point / color", L"静止キャプチャして座標と色を取得" };
+
         if (t == PickTarget::TemplateRegion) {
-            setStatus({ L"Show the target, then F1: freeze & drag a region / Esc: cancel",
-                L"対象を表示して F1: 静止キャプチャしてドラッグで領域指定 / Esc: キャンセル" });
+            setStatus({ L"[Waiting for F1] Show the target, then F1: freeze & drag a region / Esc: cancel",
+                L"【F1待ち】対象を表示して F1: 静止キャプチャしてドラッグで領域指定 / Esc: キャンセル" });
         }
         else if (t == PickTarget::TemplateImage) {
-            setStatus({ L"Show the target, then F1: freeze & drag the template image / Esc: cancel",
-                L"対象を表示して F1: 静止キャプチャしてドラッグでテンプレート画像を切り出し / Esc: キャンセル" });
+            setStatus({ L"[Waiting for F1] Show the target, then F1: freeze & drag the template image / Esc: cancel",
+                L"【F1待ち】対象を表示して F1: 静止キャプチャしてドラッグでテンプレート画像を切り出し / Esc: キャンセル" });
         }
         else {
-            setStatus({ L"Show the target, then F1: freeze & pick on capture / Esc: cancel",
-                L"対象を表示して F1: 静止キャプチャから取得 / Esc: キャンセル" });
+            setStatus({ L"[Waiting for F1] Show the target, then F1: freeze & pick on capture / Esc: cancel",
+                L"【F1待ち】対象を表示して F1: 静止キャプチャから取得 / Esc: キャンセル" });
+        }
+        setPickButtonCaption(t, true);
+        InvalidateRect(status, nullptr, TRUE);
+        pickBanner.show(
+            Lang::tr(L"Waiting for F1  -  press F1 to capture", L"F1 キー待ち  ―  F1 でキャプチャ"),
+            std::wstring(Lang::tr(L"Show the target, then F1: ", L"対象を表示して F1: ")) + what.get() +
+                Lang::tr(L"   /   Esc: cancel", L"   /   Esc: キャンセル"),
+            dpi);
+    }
+
+    HWND App::pickButton(PickTarget t) const {
+        switch (t) {
+        case PickTarget::Event:          return evPick;
+        case PickTarget::StepAction:     return stAPick;
+        case PickTarget::TemplateRegion: return stRPick;
+        case PickTarget::TemplateImage:  return stTCapture;
+        default:                         return nullptr;
+        }
+    }
+
+    // While waiting, the pick button shows that F1 is expected (clicking it again cancels)
+    void App::setPickButtonCaption(PickTarget t, bool waiting) {
+        HWND b = pickButton(t);
+        if (!b) return;
+        if (waiting) {
+            SetWindowTextW(b, t == PickTarget::Event
+                ? Lang::tr(L">> Waiting for F1 (click: cancel)", L"▶ F1待ち中… (クリックで取消)")
+                : Lang::tr(L">> F1...", L"▶ F1待ち…"));
+            return;
+        }
+        for (const auto& tx : texts) {
+            if (tx.first == b) { SetWindowTextW(b, tx.second.get()); break; }
         }
     }
 
     void App::endPick() {
         UnregisterHotKey(hwnd, HOTKEY_CAPTURE);
         UnregisterHotKey(hwnd, HOTKEY_CANCEL);
+        pickBanner.hide();
+        if (pickTarget != PickTarget::None) setPickButtonCaption(pickTarget, false);
         pickTarget = PickTarget::None;
+        InvalidateRect(status, nullptr, TRUE);
     }
 
     void App::onPickHotkey(int id) {
@@ -1619,6 +1812,14 @@ namespace {
 
         case WM_CTLCOLORSTATIC:
             if ((HWND)lp == evPreview && previewBrush) return (LRESULT)previewBrush;
+            if ((HWND)lp == status && pickTarget != PickTarget::None) {
+                // Highlight the status bar while a pick waits for F1
+                if (!pickStatusBrush) pickStatusBrush = CreateSolidBrush(RGB(255, 225, 150));
+                HDC dc = (HDC)wp;
+                SetTextColor(dc, RGB(180, 0, 0));
+                SetBkColor(dc, RGB(255, 225, 150));
+                return (LRESULT)pickStatusBrush;
+            }
             break;
 
         case WM_TIMER:
@@ -1644,9 +1845,11 @@ namespace {
         case WM_DESTROY:
             KillTimer(hwnd, TIMER_STATUS);
             endPick();
+            pickBanner.destroy();
             runner.stop();
             Logger::setSink(nullptr);
             if (previewBrush) DeleteObject(previewBrush);
+            if (pickStatusBrush) DeleteObject(pickStatusBrush);
             PostQuitMessage(0);
             return 0;
         }

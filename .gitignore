@@ -367,3 +367,15 @@ FodyWeavers.xsd
 !ArgusShift/dependence/opencv/build/x64/
 !ArgusShift/dependence/opencv/build/x64/vc16/bin/
 ArgusShift/dependence/opencv/build/x64/vc16/bin/*.exe
+
+# OpenCV: keep only what the build needs (headers, import libs, runtime DLLs)
+ArgusShift/dependence/opencv/*
+!ArgusShift/dependence/opencv/build/
+ArgusShift/dependence/opencv/build/*
+!ArgusShift/dependence/opencv/build/include/
+!ArgusShift/dependence/opencv/build/x64/
+ArgusShift/dependence/opencv/build/x64/*
+!ArgusShift/dependence/opencv/build/x64/vc16/
+ArgusShift/dependence/opencv/build/x64/vc16/*
+!ArgusShift/dependence/opencv/build/x64/vc16/lib/
+!ArgusShift/dependence/opencv/build/x64/vc16/bin/

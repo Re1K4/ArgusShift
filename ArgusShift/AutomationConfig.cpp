@@ -333,7 +333,6 @@ namespace Automation {
     // Text format (UTF-8), one record per line, fields separated by TAB.
 
     static const char* FILE_MAGIC = "ARGUSSHIFT\t1";
-    static const char* LEGACY_FILE_MAGIC = "CPPAUTOMATION\t1"; // files saved before the rename
 
     static std::string esc(const std::wstring& ws) {
         std::string s = toUtf8(ws), out;
@@ -420,7 +419,7 @@ namespace Automation {
         if (!std::getline(f, line)) { error = Lang::tr(L"Empty file.", L"ファイルが空です。"); return false; }
         if (line.size() >= 3 && (unsigned char)line[0] == 0xEF) line = line.substr(3); // BOM
         if (!line.empty() && line.back() == '\r') line.pop_back();
-        if (line != FILE_MAGIC && line != LEGACY_FILE_MAGIC) { error = Lang::tr(L"Not an ArgusShift project file.", L"ArgusShiftのプロジェクトファイルではありません。"); return false; }
+        if (line != FILE_MAGIC) { error = Lang::tr(L"Not an ArgusShift project file.", L"ArgusShiftのプロジェクトファイルではありません。"); return false; }
 
         Project p;
         p.coordMode = CoordMode::Screen;  // files without a COORD record used screen coordinates
